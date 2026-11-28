@@ -133,10 +133,18 @@ static void local_sync(msg_type_t t, uint32_t a, uint32_t b) {
     sync_msg(&h, buf);
 }
 
+/* gestor de un lock o barrera entre los nodos vivos, igual que sync.c:
+ * si se cae el gestor, los demas eligen otro */
+static node_id_t gestor_stub(int id) {
+    node_id_t on[DSM_MAX_NODES]; int n = 0;
+    for (int i = 0; i < stub_n; i++) if (i == stub_self || st[i] != NODE_OFFLINE) on[n++] = (node_id_t)i;
+    return n ? on[(uint32_t)id % (uint32_t)n] : (node_id_t)stub_self;
+}
+
 int dsm_barrier(dsm_ctx_t *ctx, int id, int n) {
     (void)ctx;
     if (atomic_load(&g_task_failed)) return DSM_ERR_NODE_DOWN;
-    node_id_t co = (node_id_t)(id % stub_n);
+    node_id_t co = gestor_stub(id);
     if (co != stub_self && st[co] == NODE_OFFLINE) return DSM_ERR_NODE_DOWN;
     if (co == stub_self) local_sync(MSG_BARRIER_ARRIVE, (uint32_t)id, (uint32_t)n);
     else send_u32(co, MSG_BARRIER_ARRIVE, (uint32_t)id, (uint32_t)n);
@@ -151,7 +159,7 @@ int dsm_lock(dsm_ctx_t *ctx, int id) {
     (void)ctx;
     if (atomic_load(&g_task_failed)) return DSM_ERR_NODE_DOWN;
     pthread_mutex_lock(&lk_local[id % NLK]);               /* un solo hilo por nodo pide al gestor */
-    node_id_t mg = (node_id_t)(id % stub_n);
+    node_id_t mg = gestor_stub(id);
     if (mg != stub_self && st[mg] == NODE_OFFLINE) {
         pthread_mutex_unlock(&lk_local[id % NLK]);
         return DSM_ERR_NODE_DOWN;
@@ -171,7 +179,7 @@ int dsm_lock(dsm_ctx_t *ctx, int id) {
 }
 int dsm_unlock(dsm_ctx_t *ctx, int id) {
     (void)ctx;
-    node_id_t mg = (node_id_t)(id % stub_n);
+    node_id_t mg = gestor_stub(id);
     if (mg == stub_self) local_sync(MSG_LOCK_REL, (uint32_t)id, 0); else send_u32(mg, MSG_LOCK_REL, (uint32_t)id, 0);
     pthread_mutex_unlock(&lk_local[id % NLK]);
     return DSM_OK;

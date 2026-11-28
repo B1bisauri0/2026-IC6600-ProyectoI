@@ -82,6 +82,7 @@ static uint8_t      *slot_used;
 static uint32_t      nslots;
 static pthread_mutex_t slot_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread fault_slot_t *tls_slot __attribute__((tls_model("initial-exec")));
+static __thread int tls_reintentos __attribute__((tls_model("initial-exec")));   /* esperas por recuperacion */
 #if !defined(__x86_64__)
 static __thread vpn_t tls_last_vpn = NIL;     /* respaldo sec. 3.3 (solo no-x86) */
 #endif
@@ -194,6 +195,17 @@ static void segv_handler(int sig, siginfo_t *si, void *ucv) {
         errno = saved;
         return;                          /* la instruccion se repite y mata el proceso */
     }
+    if (r == DSM_ERR_NODE_DOWN && g_n.cfg.replication_factor >= 2 && tls_reintentos < 150) {
+        /* con replica, el respaldo va a tomar el lugar del home caido: se
+         * espera un poco y se repite la instruccion (vuelve a fallar y se
+         * pide al nuevo home). nanosleep es async-signal-safe. */
+        tls_reintentos++;
+        struct timespec ts = { 0, 200 * 1000000L };
+        nanosleep(&ts, NULL);
+        errno = saved;
+        return;
+    }
+    tls_reintentos = 0;
     if (r < 0) {                         /* politica P3 (sec. 7) */
         char msg[200]; size_t n = 0;
         n = put_str(msg, n, "[dsm] ERROR: acceso a la pagina ");
@@ -402,10 +414,32 @@ static char *thread_buf(void) {
 /* ------------------------------------------------------------------------- */
 /* Reemplazo de la cache remota (11.2, prototipo 1: FIFO)                     */
 /* ------------------------------------------------------------------------- */
-static void punch(vpn_t v, uint32_t n) {
+/* Paginas de las que este nodo guarda la REPLICA (es el backup de su home).
+ * La replica vive en el mismo marco que la cache de esa pagina, asi que el
+ * desalojo o una invalidacion no deben liberar ese marco: si lo hicieran,
+ * se perderia la copia de respaldo (sec. 7.1). */
+static _Atomic uint8_t *replicas;
+
+void pager_mark_replica(vpn_t v) {
+    if (replicas && v < g_n.n_vpages) atomic_store(&replicas[v], 1);
+}
+
+static void punch_one(vpn_t v, uint32_t n) {
     if (fallocate(g_n.memfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                   (off_t)v << g_n.page_shift, (off_t)n << g_n.page_shift) < 0)
         LOG_ERR("fallocate(PUNCH_HOLE) fallo: %s\n", strerror(errno));
+}
+
+static void punch(vpn_t v, uint32_t n) {
+    if (!replicas) { punch_one(v, n); return; }
+    uint32_t i = 0;
+    while (i < n) {                          /* libera solo los tramos que no son replica */
+        if (atomic_load(&replicas[v + i])) { i++; continue; }
+        uint32_t j = i;
+        while (j < n && !atomic_load(&replicas[v + j])) j++;
+        punch_one(v + i, j - i);
+        i = j;
+    }
 }
 
 /* Desaloja una pagina remota. Devuelve 1 si la desalojo. */
@@ -864,6 +898,8 @@ void pager_reset_range(vpn_t start, uint32_t n) {
         pager_page_unlock(v);
     }
     mprot(VPN_APP(start), (size_t)n << g_n.page_shift, PROT_NONE);
+    if (replicas)
+        for (uint32_t i = 0; i < n; i++) atomic_store(&replicas[start + i], 0);
     punch(start, n);
     if (homes) STAT_SUB(pages_home, homes);
 }
@@ -938,6 +974,8 @@ int pager_init(void) {
     fprev = map_sparse(g_n.n_vpages * sizeof(uint32_t));
     fnext = map_sparse(g_n.n_vpages * sizeof(uint32_t));
     if (!fprev || !fnext) return DSM_ERR_NOMEM;
+    replicas = map_sparse(g_n.n_vpages);   /* 1 byte por pagina, se llena solo lo que se usa */
+    if (!replicas) return DSM_ERR_NOMEM;
     sem_init(&pager_sem, 0, 0);
 
     clock_hand = NIL;

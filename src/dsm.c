@@ -846,6 +846,7 @@ int alloc_update_extent_nodes(vpn_t vstart, uint32_t n_pages, node_id_t new_home
 
 void dsm_on_node_down(node_id_t id) {
     if (!g_n.ready) return;
+    replica_caida_vista();              /* primero: invalida un checkpoint en curso */
     dir_on_node_down(id);
     pager_on_node_down(id);
     replica_on_node_down(id);
@@ -1038,6 +1039,8 @@ void dsm_msg_dispatch(const msg_hdr_t *h, const uint8_t *body) {
     case MSG_HOME_CHANGE:        replica_handle_home_change(h, body); break;
     case MSG_HOME_CHANGE_ACK:    replica_handle_home_change_ack(h, body); break;
     case MSG_RECOVER_DONE:       replica_handle_recover_done(h, body); break;
+    case MSG_CHECKPOINT_REQ:     replica_handle_checkpoint_req(h, body); break;
+    case MSG_CHECKPOINT_DONE:    replica_handle_checkpoint_done(h, body); break;
 
     default: break;
     }

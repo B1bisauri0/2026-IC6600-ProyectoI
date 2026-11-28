@@ -42,6 +42,7 @@ void pager_reset_range(vpn_t start, uint32_t n);       /* estado I, PROT_NONE, l
 
 /* Caida de nodos y cierre ordenado */
 void pager_on_node_down(node_id_t n);
+void pager_mark_replica(vpn_t v);     /* este nodo guarda la replica de v: no liberar su marco */
 int  pager_writeback_all(void);        /* devuelve las paginas M ajenas a su home (LEAVE) */
 
 /* Consultas / depuracion */

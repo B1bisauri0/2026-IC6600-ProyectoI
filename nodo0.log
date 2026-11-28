@@ -1,0 +1,19 @@
+[nodo 0] escuchando en 127.0.0.1:27000 (datos), consultas en el puerto 27002. 3 nodos configurados.
+[nodo 0] el nodo 2 pasa a ONLINE
+[nodo 0] el nodo 1 pasa a ONLINE
+[nodo 0] corriendo life (pid de dsm_run 12675)
+[nodo 0] el nodo 2 pasa a OFFLINE
+[nodo 0] el nodo 2 pasa a ONLINE
+[nodo 0] corriendo filestore (pid de dsm_run 12705)
+[nodo 0] put: 1 / 50 MiB
+[nodo 0] put /tmp/prueba.bin -> 'prueba': 50.0 MiB en 0.27 s (182.0 MiB/s)
+[nodo 0] sha256 d2f59be0bc80b6221b64046e20e4ad5eda119254ff9299e656a0e0bd265735eb
+[nodo 0] filestore terminó con 0
+[nodo 0] corriendo filestore (pid de dsm_run 12712)
+[nodo 0] verify 'prueba': 50.0 MiB en 0.26 s (195.9 MiB/s)
+[nodo 0] sha256 d2f59be0bc80b6221b64046e20e4ad5eda119254ff9299e656a0e0bd265735eb OK (igual al original)
+[nodo 0] filestore terminó con 0
+[nodo 0] el nodo 1 pasa a OFFLINE
+[nodo 0] el nodo 2 pasa a OFFLINE
+
+[nodo 0] saliendo...

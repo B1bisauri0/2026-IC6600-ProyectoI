@@ -6,7 +6,7 @@ INC     = -Iinclude -Isrc
 SRC  = $(wildcard src/*.c)
 OBJ  = $(SRC:.c=.o)
 
-all: dsm_node dsm_query dsm_run tools/dsm_lab apps/life/life.so
+all: dsm_node dsm_query dsm_run tools/dsm_lab apps/life/life.so apps/filestore/filestore.so
 
 dsm_node: $(OBJ)
 	$(CC) $(OBJ) -o $@ $(LDFLAGS)
@@ -26,7 +26,8 @@ apps/life/life.so: apps/life/life.c apps/life/life_common.h
 dsm_run: tools/dsm_run.c
 	$(CC) $(CFLAGS) $< -o $@
 
-# TODO para el Final (Tamara)
+apps/filestore/filestore.so: apps/filestore/filestore.c apps/filestore/sha256.c apps/filestore/sha256.h
+	$(CC) $(CFLAGS) -shared -fPIC $(INC) -o $@ apps/filestore/filestore.c apps/filestore/sha256.c
 
 tests: all
 	bash tests/run_local.sh
@@ -36,6 +37,6 @@ asan: LDFLAGS += -fsanitize=address
 asan: clean all
 
 clean:
-	rm -f src/*.o dsm_node dsm_query tools/dsm_lab apps/life/life.so
+	rm -f src/*.o dsm_node dsm_query dsm_run tools/dsm_lab apps/life/life.so apps/filestore/filestore.so
 
 .PHONY: all asan clean tests

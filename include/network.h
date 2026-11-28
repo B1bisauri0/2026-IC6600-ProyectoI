@@ -20,6 +20,12 @@ int  net_is_connected(node_id_t id);
 typedef void (*net_conn_cb_t)(node_id_t id, int up);
 void net_on_connection(net_conn_cb_t cb);
 
+/* Se llama en el hilo lector cada vez que llega un mensaje de un nodo, antes
+ * de la cola: membership lo usa como señal de vida, así un latido no queda
+ * esperando detrás de otros mensajes del mismo nodo. Debe ser rápida. */
+typedef void (*net_rx_cb_t)(node_id_t id);
+void net_on_rx(net_rx_cb_t cb);
+
 /* Funciones de envío y recepción completas (manejan envíos parciales). */
 int send_all(int fd, const void *buf, size_t n);
 int recv_all(int fd, void *buf, size_t n);

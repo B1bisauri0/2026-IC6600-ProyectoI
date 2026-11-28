@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include "membership.h"
 #include "network.h"
+#include "sync.h"
 
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -115,12 +116,39 @@ static void on_heartbeat(const msg_hdr_t *h, const void *body) {
     pthread_mutex_unlock(&lock);
 }
 
+/* avisa la caida en un hilo aparte: la recuperacion espera respuestas por la
+ * red, y si se hiciera en el trabajador que atendio el LEAVE se trabaria
+ * (con worker_threads=1 nadie procesaria esas respuestas) */
+static void *caida_main(void *arg) {
+    node_id_t id = (node_id_t)(uintptr_t)arg;
+    sync_on_node_down(id);
+    dsm_on_node_down(id);
+    return NULL;
+}
+
 static void on_leave(const msg_hdr_t *h, const void *body) {
     (void)body;
     pthread_mutex_lock(&lock);
     int cayo = set_status(h->src, NODE_OFFLINE);
     pthread_mutex_unlock(&lock);
-    if (cayo) dsm_on_node_down(h->src);
+    if (cayo) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, caida_main, (void *)(uintptr_t)h->src) == 0) pthread_detach(t);
+        else { sync_on_node_down(h->src); dsm_on_node_down(h->src); }
+    }
+}
+
+/* cualquier mensaje que llega (lo avisa el lector de network.c) cuenta como
+ * latido. Un nodo OFFLINE no revive por aquí: eso lo hace su JOIN/HEARTBEAT */
+static void on_rx(node_id_t id) {
+    if (id >= MAX_PEERS) return;
+    pthread_mutex_lock(&lock);
+    if (nodes[id].status != NODE_OFFLINE) {
+        nodes[id].last_hb_ms = now_ms();
+        nodes[id].missed_hb = 0;
+        if (nodes[id].status == NODE_SUSPECT) set_status(id, NODE_ONLINE);
+    }
+    pthread_mutex_unlock(&lock);
 }
 
 static void on_connection(node_id_t id, int up) {
@@ -128,7 +156,7 @@ static void on_connection(node_id_t id, int up) {
     pthread_mutex_lock(&lock);
     int cayo = set_status(id, NODE_OFFLINE);
     pthread_mutex_unlock(&lock);
-    if (cayo) dsm_on_node_down(id);
+    if (cayo) { sync_on_node_down(id); dsm_on_node_down(id); }
 }
 
 /* ---------------- hilo de heartbeat ---------------- */
@@ -161,7 +189,7 @@ static void *heartbeat_main(void *arg) {
                 else if (n->missed_hb >= 1) set_status((node_id_t)i, NODE_SUSPECT);
             }
             pthread_mutex_unlock(&lock);
-            if (cayo) dsm_on_node_down((node_id_t)i);   /* afuera del lock */
+            if (cayo) { sync_on_node_down((node_id_t)i); dsm_on_node_down((node_id_t)i); }   /* afuera del lock */
         }
     }
     return NULL;
@@ -182,6 +210,7 @@ int membership_start(const dsm_config_t *c, int self) {
     net_register_handler(MSG_HEARTBEAT, on_heartbeat);
     net_register_handler(MSG_LEAVE, on_leave);
     net_on_connection(on_connection);
+    net_on_rx(on_rx);
 
     pthread_t t;
     pthread_create(&t, NULL, heartbeat_main, NULL);

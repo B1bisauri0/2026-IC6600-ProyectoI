@@ -135,6 +135,7 @@ typedef enum {
     MSG_TASK_START = 50, MSG_TASK_DONE = 51,
     MSG_REPLICA_UPDATE = 60, MSG_REPLICA_ACK = 61, MSG_HOME_CHANGE = 62,
     MSG_HOME_CHANGE_ACK = 63, MSG_RECOVER_DONE = 64,
+    MSG_CHECKPOINT_REQ = 65, MSG_CHECKPOINT_DONE = 66,   /* punto de control de todo el cluster */
     MSG_ERROR = 99
 } msg_type_t;
 

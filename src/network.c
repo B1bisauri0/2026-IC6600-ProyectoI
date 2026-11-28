@@ -54,6 +54,7 @@ static conn_t             conns[MAX_PEERS];
 static pthread_mutex_t    conns_lock = PTHREAD_MUTEX_INITIALIZER;
 static msg_handler_t      handlers[256];
 static net_conn_cb_t      conn_cb;
+static net_rx_cb_t        rx_cb;
 static volatile int       running;
 static int                listen_fd = -1;
 
@@ -119,6 +120,7 @@ uint32_t  net_epoch(void)     { return my_epoch; }
 
 void net_register_handler(uint8_t type, msg_handler_t fn) { handlers[type] = fn; }
 void net_on_connection(net_conn_cb_t cb) { conn_cb = cb; }
+void net_on_rx(net_rx_cb_t cb) { rx_cb = cb; }
 
 int net_is_connected(node_id_t id) {
     if (id >= cfg->n_peers) return 0;
@@ -310,6 +312,7 @@ static void *reader_main(void *arg) {
             if (conn_cb) conn_cb((node_id_t)peer, 1);
         }
         h.src = (uint16_t)peer;          /* por esta conexión solo habla ese nodo */
+        if (rx_cb) rx_cb((node_id_t)peer);   /* llegó algo: el nodo está vivo */
         enqueue(&h, body);
     }
     if (peer >= 0) conn_drop((node_id_t)peer, a.fd);

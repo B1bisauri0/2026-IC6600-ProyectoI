@@ -49,6 +49,10 @@ static inline int32_t *row_ptr(const work_t *w, int g, int r) {   /* r = 0 .. n+
     return (int32_t *)(w->grid[g] + (size_t)p * w->stride);
 }
 
+/* si una barrera falla (se cayó un nodo), el hilo se detiene sin tocar el
+ * punto de control: así con --ft se puede reanudar desde la última generación buena */
+#define BARRERA(id) do { if (dsm_barrier(ctx, (id), total) != DSM_OK) { dsm_thread_unregister(ctx); return (void *)1; } } while (0)
+
 static void *worker(void *arg) {
     work_t *w = arg;
     dsm_ctx_t *ctx = w->ctx;
@@ -66,7 +70,7 @@ static void *worker(void *arg) {
             for (int c = 1; c <= n; c++) row[c] = life_init_cell(w->pat, w->seed, i + 1, c);
         }
     }
-    dsm_barrier(ctx, 10, total);
+    BARRERA(10);
 
     for (int g = start_g; g < w->gens; g++) {
         int cur = g & 1, nxt = cur ^ 1;
@@ -85,26 +89,34 @@ static void *worker(void *arg) {
         dsm_lock(ctx, 1);                                          /* contadores compartidos */
         w->cnt[0] += alive; w->cnt[1] += born; w->cnt[2] += died;
         dsm_unlock(ctx, 1);
-        dsm_barrier(ctx, 100 + 2 * g, total);
+        BARRERA(100 + 2 * g);
         if (w->is_leader_thread) {
             if (!w->quiet)
                 dsm_printf(ctx, "gen %d vivas=%llu nacidas=%llu muertas=%llu\n", g + 1,
                            (unsigned long long)w->cnt[0], (unsigned long long)w->cnt[1], (unsigned long long)w->cnt[2]);
             w->cnt[0] = w->cnt[1] = w->cnt[2] = 0;
         }
-        dsm_barrier(ctx, 101 + 2 * g, total);
+        BARRERA(101 + 2 * g);
 
         /* Tolerancia a fallos (--ft, sec. 14.4): checkpoint y barrera por generacion */
         if (w->ft && w->ft_meta) {
             if (w->is_leader_thread) {
+                uint64_t ant0 = w->ft_meta[0], ant1 = w->ft_meta[1];
                 w->ft_meta[0] = (uint64_t)(g + 1);
                 w->ft_meta[1] = (uint64_t)nxt;
-                dsm_checkpoint(ctx);
+                if (dsm_checkpoint(ctx) != DSM_OK) {
+                    /* el punto de control quedó a medias (se cayó un nodo): se
+                     * vuelve a la generación anterior, que sí quedó completa */
+                    w->ft_meta[0] = ant0;
+                    w->ft_meta[1] = ant1;
+                    dsm_thread_unregister(ctx);
+                    return (void *)1;
+                }
             }
-            dsm_barrier(ctx, 300 + 2 * g, total);
+            BARRERA(300 + 2 * g);
         }
     }
-    dsm_barrier(ctx, 500, total);
+    BARRERA(500);
     if (w->is_leader_thread && !w->quiet) {
         int final_g = (w->gens & 1);
         uint64_t gh = 0;
@@ -144,8 +156,17 @@ int dsm_app_main(dsm_ctx_t *ctx, int argc, char **argv) {
     int homes = dsm_num_nodes(ctx);                    /* nodos que aportan memoria */
     int me_id = dsm_node_id(ctx);
     int nprocs = solo ? 1 : homes;
-    int part = solo ? 0 : me_id;                       /* posicion de este nodo entre los que calculan */
-    int leader = solo ? me_id : 0;
+    /* posición de este nodo entre los que están ONLINE y líder = el de id más
+     * bajo. Con el id directo, si se cae el nodo 1 la banda 1 queda sin calcular */
+    dsm_node_status_t ns[DSM_MAX_NODES];
+    int nn = dsm_get_nodes(ctx, ns, DSM_MAX_NODES), rank = 0, lowest = -1;
+    for (int i = 0; i < nn; i++) {
+        if (ns[i].status != NODE_ONLINE) continue;
+        if (lowest < 0) lowest = ns[i].id;
+        if (ns[i].id < me_id) rank++;
+    }
+    int part = solo ? 0 : rank;                        /* posicion de este nodo entre los que calculan */
+    int leader = solo ? me_id : (lowest >= 0 ? lowest : 0);
     size_t page_sz = dsm_page_size(ctx);
     if (!page_sz) page_sz = 4096u;
     size_t row_bytes = (size_t)(n + 2) * sizeof(int32_t);
@@ -164,6 +185,9 @@ int dsm_app_main(dsm_ctx_t *ctx, int argc, char **argv) {
                 g[0] = dsm_lookup(ctx, "life_g0");
                 g[1] = dsm_lookup(ctx, "life_g1");
                 cnt = dsm_lookup(ctx, "life_cnt");
+                if (cnt && me_id == leader) cnt[0] = cnt[1] = cnt[2] = 0;   /* sumas a medias de la generación perdida */
+                if (me_id == leader) dsm_printf(ctx, "reanudando desde la generación %llu en %d nodo(s)\n",
+                                                (unsigned long long)ft_meta[0], nprocs);
             }
         }
     }
@@ -210,7 +234,7 @@ int dsm_app_main(dsm_ctx_t *ctx, int argc, char **argv) {
     }
     int rc = 0;
     for (int t = 0; t < T; t++) { void *r; pthread_join(th[t], &r); if (r) rc = 1; }
-    if (me_id == leader) {                             /* los demas ya pasaron la ultima barrera */
+    if (me_id == leader && (rc == 0 || !ft)) {         /* con --ft y error se conserva todo para reanudar */
         usleep(200000);
         dsm_free(ctx, g[0]); dsm_free(ctx, g[1]); dsm_free(ctx, cnt);
         if (ft && ft_meta) dsm_free(ctx, ft_meta);

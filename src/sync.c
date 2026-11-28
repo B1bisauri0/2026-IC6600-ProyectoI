@@ -18,6 +18,7 @@
 #include "network.h"
 #include "dsm.h"
 #include "task.h"
+#include "membership.h"
 
 #include <stdarg.h>
 #include <arpa/inet.h>
@@ -44,16 +45,18 @@ static req_id_t           next_req = 1;
 typedef struct wait {
     req_id_t        req;
     int             done;
+    int             err;      /* el gestor contestó con error (se cayó un nodo) */
     pthread_cond_t  cond;
     struct wait    *next;
 } wait_t;
 
 static wait_t *waits;   /* protegido por mtx */
 
-static void wake(req_id_t req) {             /* llamar con mtx tomado */
+static void wake_rc(req_id_t req, int err) {  /* llamar con mtx tomado */
     for (wait_t *w = waits; w; w = w->next)
-        if (w->req == req) { w->done = 1; pthread_cond_signal(&w->cond); return; }
+        if (w->req == req) { w->done = 1; w->err = err; pthread_cond_signal(&w->cond); return; }
 }
+static void wake(req_id_t req) { wake_rc(req, 0); }
 
 /* Espera a que req termine. Llamar con mtx tomado; lo devuelve tomado. */
 static int wait_for(wait_t *w, node_id_t manager) {
@@ -66,6 +69,7 @@ static int wait_for(wait_t *w, node_id_t manager) {
         pthread_cond_timedwait(&w->cond, &mtx, &ts);
         if (!w->done && manager != self_id && !net_is_connected(manager)) { rc = ERR_NODE_DOWN; break; }
     }
+    if (w->done && w->err) rc = ERR_NODE_DOWN;
     for (wait_t **p = &waits; *p; p = &(*p)->next)
         if (*p == w) { *p = w->next; break; }
     pthread_cond_destroy(&w->cond);
@@ -75,6 +79,7 @@ static int wait_for(wait_t *w, node_id_t manager) {
 static void wait_init(wait_t *w, req_id_t req) {
     w->req = req;
     w->done = 0;
+    w->err = 0;
     pthread_cond_init(&w->cond, NULL);
     w->next = waits;
     waits = w;
@@ -157,7 +162,25 @@ static int mgr_lock_rel(uint32_t id, node_id_t node, uint32_t tid) {
     return 0;
 }
 
+static int hubo_caida;   /* se cayó un nodo y todavía no han vuelto todos */
+
+/* contesta a quien llegó a una barrera (o pidió un lock) con error */
+static void responder_error(node_id_t node, req_id_t req, uint8_t tipo, uint32_t id) {
+    if (node == self_id) { wake_rc(req, 1); return; }
+    body_sync_t body = { htonl(id), 0 };
+    net_send(node, tipo, F_REPLY | F_ERROR, req, &body, sizeof body);
+}
+
 static void mgr_barrier_arrive(uint32_t id, uint32_t n, node_id_t node, req_id_t req) {
+    if (hubo_caida) {
+        /* con un nodo menos, la barrera nunca va a completarse: avisar de una vez */
+        node_id_t on[DSM_MAX_NODES];
+        if (membership_online_ids(on, DSM_MAX_NODES) < cfg->n_peers) {
+            responder_error(node, req, MSG_BARRIER_GO, id);
+            return;
+        }
+        hubo_caida = 0;   /* ya volvieron todos */
+    }
     barst_t *b = get_barrier(id);
     waiter_t *w = calloc(1, sizeof *w);
     w->node = node; w->req = req;
@@ -208,7 +231,46 @@ static void on_barrier_arrive(const msg_hdr_t *h, const void *body) {
 static void on_reply(const msg_hdr_t *h, const void *body) {   /* LOCK_GRANT y BARRIER_GO */
     (void)body;
     pthread_mutex_lock(&mtx);
-    wake(h->req_id);
+    wake_rc(h->req_id, (h->flags & F_ERROR) != 0);
+    pthread_mutex_unlock(&mtx);
+}
+
+/* Arranca una app nueva (task.c): las barreras vuelven a funcionar normal,
+ * aunque falte un nodo, porque la app nueva ya cuenta solo los que están */
+void sync_reset_caida(void) {
+    pthread_mutex_lock(&mtx);
+    hubo_caida = 0;
+    pthread_mutex_unlock(&mtx);
+}
+
+/* Se cayó un nodo (lo llama membership.c, fuera de su lock):
+ *  - los locks que tenía se liberan y se le dan al siguiente en la cola
+ *  - sus solicitudes en cola se borran
+ *  - las barreras que estaban esperando se sueltan con error, porque ya no
+ *    van a llegar todos (las apps reciben DSM_ERR_NODE_DOWN, sec. 7.1) */
+void sync_on_node_down(node_id_t id) {
+    pthread_mutex_lock(&mtx);
+    hubo_caida = 1;
+    for (lockst_t *l = locks; l; l = l->next) {
+        for (waiter_t **pp = &l->head; *pp;) {
+            if ((*pp)->node == id) { waiter_t *x = *pp; *pp = x->next; free(x); }
+            else pp = &(*pp)->next;
+        }
+        l->tail = NULL;
+        for (waiter_t *w = l->head; w; w = w->next) l->tail = w;
+        if (l->held && l->owner_node == id) mgr_lock_rel(l->id, id, l->owner_tid);
+    }
+    while (barriers) {
+        barst_t *b = barriers;
+        barriers = b->next;
+        for (waiter_t *w = b->arrived; w;) {
+            waiter_t *next = w->next;
+            if (w->node != id) responder_error(w->node, w->req, MSG_BARRIER_GO, b->id);
+            free(w);
+            w = next;
+        }
+        free(b);
+    }
     pthread_mutex_unlock(&mtx);
 }
 
@@ -216,9 +278,19 @@ static void on_reply(const msg_hdr_t *h, const void *body) {   /* LOCK_GRANT y B
 
 static uint32_t my_tid(void) { return (uint32_t)syscall(SYS_gettid); }
 
+/* gestor de un lock o barrera: se elige entre los nodos ONLINE (en orden de id),
+ * así si se cae el gestor los demás siguen de acuerdo en uno vivo. Con todos
+ * los nodos ONLINE da lo mismo que id % n_peers */
+static node_id_t gestor_de(int id) {
+    node_id_t on[DSM_MAX_NODES];
+    int n = membership_online_ids(on, DSM_MAX_NODES);
+    if (n <= 0) return self_id;
+    return on[(uint32_t)id % (uint32_t)n];
+}
+
 int sync_lock(int lock_id) {
     if (lock_id < 0) return ERR_INVAL;
-    node_id_t mgr = (node_id_t)(lock_id % cfg->n_peers);
+    node_id_t mgr = gestor_de(lock_id);
     uint32_t tid = my_tid();
     wait_t w;
 
@@ -243,7 +315,7 @@ int sync_lock(int lock_id) {
 
 int sync_unlock(int lock_id) {
     if (lock_id < 0) return ERR_INVAL;
-    node_id_t mgr = (node_id_t)(lock_id % cfg->n_peers);
+    node_id_t mgr = gestor_de(lock_id);
     uint32_t tid = my_tid();
     int rc = 0;
     pthread_mutex_lock(&mtx);
@@ -259,7 +331,7 @@ int sync_unlock(int lock_id) {
 
 int sync_barrier(int barrier_id, int n) {
     if (barrier_id < 0 || n <= 0) return ERR_INVAL;
-    node_id_t coord = (node_id_t)(barrier_id % cfg->n_peers);
+    node_id_t coord = gestor_de(barrier_id);
     wait_t w;
 
     pthread_mutex_lock(&mtx);
@@ -302,8 +374,8 @@ int dsm_unlock(dsm_ctx_t *ctx, int lock_id) { (void)ctx; return sync_unlock(lock
 int dsm_barrier(dsm_ctx_t *ctx, int id, int n) { (void)ctx; return sync_barrier(id, n); }
 
 /* printf con el número de nodo adelante, para saber quién imprimió.
-Sale en la terminal del nodo y, si la app la lanzó dsm_run, también en la
-terminal de dsm_run (task.c) */
+ * Sale en la terminal del nodo y, si la app la lanzó dsm_run, también en la
+ * terminal de dsm_run (task.c) */
 int dsm_printf(dsm_ctx_t *ctx, const char *fmt, ...) {
     char buf[1024];
     va_list ap;

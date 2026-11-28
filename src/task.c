@@ -14,6 +14,8 @@
 #include "dsm_internal.h"
 #include "espera.h"
 #include "query.h"
+#include "sync.h"
+#include "replica.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -79,6 +81,7 @@ static int correr(const char *abs, const char *ruta, int argc, char **argv, uint
     if (out) salida_poner(ctx, out);
     if (ctx_out) *ctx_out = ctx;
     atomic_store(&g_task_failed, 0);
+    sync_reset_caida();
 
     printf("[nodo %d] corriendo %s (pid de dsm_run %u)\n", g_n.self, argv[0], pid);
     fflush(stdout);
@@ -254,16 +257,20 @@ void task_registrar(void) {
 
 
 
-static void q_run(FILE *out, const char *args) {
+/* corre la app una vez (aquí y, con --all, en los demás nodos ONLINE).
+ * *se_cayo = 1 si algún nodo se cayó durante la ejecución */
+static int lanzar(FILE *out, const char *args, int *se_cayo, int *abandonada_out) {
+    *se_cayo = 0;
+    *abandonada_out = 0;
     local_t *loc = calloc(1, sizeof *loc);
-    if (!loc) return;
+    if (!loc) return DSM_ERR_NOMEM;
     snprintf(loc->linea, sizeof loc->linea, "%s", args);
     char **tok = loc->tok;
     int nt = 0;
     char *guarda;
     for (char *s = strtok_r(loc->linea, " ", &guarda); s && nt < MAX_ARGS + 4; s = strtok_r(NULL, " ", &guarda))
         tok[nt++] = s;
-    if (nt < 5) { fprintf(out, "uso interno: run PID TODOS RUTA_ABS RUTA [args]\n"); free(loc); return; }
+    if (nt < 5) { fprintf(out, "uso interno: run PID TODOS RUTA_ABS RUTA [args]\n"); free(loc); return DSM_ERR_INVAL; }
 
     uint32_t pid = (uint32_t)strtoul(tok[0], NULL, 10);
     int todos = atoi(tok[1]);
@@ -301,21 +308,48 @@ static void q_run(FILE *out, const char *args) {
     int avisado[DSM_MAX_NODES] = {0}, abandonada;
     int rc = correr_vigilado(loc, lanzados, nl, avisado, &abandonada);
     if (!abandonada) free(loc);
+    *abandonada_out = abandonada;
     fprintf(out, "[nodo %d] terminó con %d\n", g_n.self, rc);
     fflush(out);
 
     /* esperar a los demás; cada uno manda lo que imprimió */
     for (int i = 0; i < nl; i++) {
-        if (avisado[i]) { espera_cancelar(reqs[i]); if (rc == 0) rc = DSM_ERR_NODE_DOWN; continue; }
+        if (avisado[i]) { espera_cancelar(reqs[i]); *se_cayo = 1; if (rc == 0) rc = DSM_ERR_NODE_DOWN; continue; }
         void *resp; uint32_t len;
         int e = espera_esperar(reqs[i], lanzados[i], INT_MAX, &resp, &len);
-        if (e != 0) { fprintf(out, "[nodo %u] se cayó antes de terminar\n", lanzados[i]); continue; }
+        if (e != 0) {
+            fprintf(out, "[nodo %u] se cayó antes de terminar\n", lanzados[i]);
+            *se_cayo = 1;
+            if (rc == 0) rc = DSM_ERR_NODE_DOWN;
+            continue;
+        }
         const uint8_t *p = resp;
         int rr = len >= 4 ? (int)r32(&p) : DSM_ERR_NET;
         if (len > 4) fwrite((char *)resp + 4, 1, len - 4, out);
         fprintf(out, "[nodo %u] terminó con %d\n", lanzados[i], rr);
         if (rr != 0 && rc == 0) rc = rr;
         free(resp);
+    }
+    return rc;
+}
+
+/* Con --all, --ft y replication_factor >= 2, si se cae un nodo durante la
+ * ejecución se espera a que termine la recuperación (RECOVER_DONE) y se
+ * vuelve a lanzar la app en los nodos que quedan; la app ve que hay un punto
+ * de control y se reanuda desde ahí (sec. 14.3). */
+static void q_run(FILE *out, const char *args) {
+    int se_cayo, abandonada;
+    int rc = lanzar(out, args, &se_cayo, &abandonada);
+    unsigned pid_x = 0; int todos = 0;
+    sscanf(args, "%u %d", &pid_x, &todos);           /* "PID TODOS ..." */
+    int reanuda = todos && strstr(args, " --ft") != NULL;
+    for (int intento = 1; rc != 0 && se_cayo && !abandonada && reanuda &&
+                          g_n.cfg.replication_factor >= 2 && intento <= 2; intento++) {
+        fprintf(out, "esperando la recuperación para reanudar (intento %d)...\n", intento);
+        fflush(out);
+        replica_wait_recover_done(60 * 1000);
+        sleep(1);                                    /* que todos apliquen el HOME_CHANGE */
+        rc = lanzar(out, args, &se_cayo, &abandonada);
     }
     fprintf(out, "fin: %s\n", rc == 0 ? "ok" : "con errores");
 }

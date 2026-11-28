@@ -23,6 +23,9 @@ void replica_handle_update(const msg_hdr_t *h, const uint8_t *body);
 void replica_handle_ack(const msg_hdr_t *h, const uint8_t *body);
 void replica_handle_home_change(const msg_hdr_t *h, const uint8_t *body);
 void replica_handle_home_change_ack(const msg_hdr_t *h, const uint8_t *body);
+void replica_caida_vista(void);
+void replica_handle_checkpoint_req(const msg_hdr_t *h, const uint8_t *body);
+void replica_handle_checkpoint_done(const msg_hdr_t *h, const uint8_t *body);
 void replica_handle_recover_done(const msg_hdr_t *h, const uint8_t *body);
 
 /* Espera a que termine una recuperacion en curso */

@@ -56,6 +56,7 @@ void puente_start(void) {
         MSG_PAGE_REQUEST, MSG_PAGE_DATA, MSG_FETCH, MSG_INVALIDATE, MSG_INVALIDATE_ACK,
         MSG_EVICT_NOTICE, MSG_WRITEBACK, MSG_WRITEBACK_ACK, MSG_ERROR,
         MSG_REPLICA_UPDATE, MSG_REPLICA_ACK, MSG_HOME_CHANGE, MSG_HOME_CHANGE_ACK, MSG_RECOVER_DONE,
+        MSG_CHECKPOINT_REQ, MSG_CHECKPOINT_DONE,
     };
     for (size_t i = 0; i < sizeof tipos; i++)
         net_register_handler(tipos[i], a_memoria);
