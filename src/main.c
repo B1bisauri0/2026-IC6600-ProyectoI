@@ -53,6 +53,10 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    /* si un cliente (dsm_query | head, dsm_run cortado) cierra el socket antes
+     * de que terminemos de responder, write daria SIGPIPE y mataria el nodo
+     * entero; asi solo devuelve EPIPE y se sigue */
+    signal(SIGPIPE, SIG_IGN);
     const char *conf = NULL;
     int id = -1, demo_l = 0, demo_b = 0;
     static struct option opts[] = {

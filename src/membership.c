@@ -166,7 +166,6 @@ static void *heartbeat_main(void *arg) {
     for (;;) {
         usleep((useconds_t)cfg->heartbeat_ms * 1000);
         body_hb_t b = { htobe64(now_ms()), htobe64(dsm_local_mem_used_bytes()) };
-        uint64_t now = now_ms();
 
         pthread_mutex_lock(&lock);
         nodes[self_id].mem_used = dsm_local_mem_used_bytes();
@@ -181,8 +180,13 @@ static void *heartbeat_main(void *arg) {
             node_state_t *n = &nodes[i];
             if (n->status != NODE_OFFLINE && n->last_hb_ms) {
                 /* latidos perdidos, con medio intervalo de tolerancia para que
-                 * un latido que llega un poco tarde no cuente como perdido */
-                uint64_t hb = (uint64_t)cfg->heartbeat_ms, age = now - n->last_hb_ms;
+                 * un latido que llega un poco tarde no cuente como perdido.
+                 * La hora se toma aqui adentro del lock: si se tomaba antes de
+                 * los net_send, un lector podia anotar un mensaje mas nuevo
+                 * mientras tanto, la resta daba negativa y como es uint64_t
+                 * quedaba enorme -> el nodo pasaba a OFFLINE sin estar caido */
+                uint64_t now = now_ms(), hb = (uint64_t)cfg->heartbeat_ms;
+                uint64_t age = now > n->last_hb_ms ? now - n->last_hb_ms : 0;
                 uint64_t missed = age > hb / 2 ? (age - hb / 2) / hb : 0;
                 n->missed_hb = missed > 255 ? 255 : (uint8_t)missed;
                 if (n->missed_hb >= cfg->heartbeat_miss_max) cayo = set_status((node_id_t)i, NODE_OFFLINE);
@@ -233,7 +237,7 @@ int membership_snapshot(dsm_node_status_t *out, int max) {
         o->mem_bytes = s->mem_bytes;
         o->mem_used = s->mem_used;
         o->mem_free = s->mem_bytes > s->mem_used ? s->mem_bytes - s->mem_used : 0;
-        o->last_hb_age_ms = i == self_id ? 0 : s->last_hb_ms ? now - s->last_hb_ms : UINT64_MAX;
+        o->last_hb_age_ms = i == self_id ? 0 : !s->last_hb_ms ? UINT64_MAX : now > s->last_hb_ms ? now - s->last_hb_ms : 0;
     }
     pthread_mutex_unlock(&lock);
     return n;
