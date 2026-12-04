@@ -24,7 +24,7 @@ static void uso(const char *p) {
 }
 
 int main(int argc, char **argv) {
-    int port = 27002, todos = 0, i = 1;
+    int port = 27702, todos = 0, i = 1;
     for (; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--all")) todos = 1;

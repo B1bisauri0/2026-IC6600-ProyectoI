@@ -17,7 +17,7 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
-    int port = 27002, i = 1;
+    int port = 27702, i = 1;
     const char *html = NULL;
     for (; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
